@@ -1,10 +1,39 @@
-
-
 import streamlit as st
 import pandas as pd
 import plotly.express as px
 
 from PIL import Image
+from ai_insights import generate_ai_summary, detect_anomalies
+
+# --- Color palette ---
+ACCENT = "#22c55e"       # green - primary accent
+ACCENT_2 = "#38bdf8"     # blue - secondary accent
+WARN = "#f97316"         # orange - anomalies
+CHART_COLORS = ["#22c55e", "#38bdf8", "#a78bfa", "#f97316", "#f472b6", "#eab308", "#2dd4bf", "#f43f5e"]
+
+CUSTOM_CSS = f"""
+<style>
+[data-testid="stMetric"] {{
+    background: linear-gradient(135deg, rgba(34,197,94,0.12), rgba(56,189,248,0.08));
+    border: 1px solid rgba(148,163,184,0.2);
+    border-radius: 12px;
+    padding: 14px 16px;
+}}
+[data-testid="stMetricValue"] {{
+    color: {ACCENT};
+}}
+.stTabs [data-baseweb="tab"] {{
+    font-weight: 600;
+}}
+.ai-summary-box {{
+    background: linear-gradient(135deg, rgba(34,197,94,0.10), rgba(167,139,250,0.10));
+    border-left: 4px solid {ACCENT};
+    border-radius: 8px;
+    padding: 16px 20px;
+    margin-bottom: 12px;
+}}
+</style>
+"""
 
 # --- Functions ---
 
@@ -21,10 +50,13 @@ def create_accounts_data(df):
 # --- Main App ---
 
 def main():
-    st.title("Personal Finance Dashboard")
+    st.set_page_config(page_title="Personal Finance Dashboard", page_icon="💰", layout="wide")
+    st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+
+    st.title("💰 Personal Finance Dashboard")
 
     # Tabs
-    tab1, tab2, tab3, tab4 = st.tabs(["Home", "Data", "Dashboard", "Documentation"])
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(["Home", "Data", "Dashboard", "AI Insights", "Documentation"])
 
     # Sidebar Filters
     with st.sidebar:
@@ -38,47 +70,27 @@ def main():
         with st.container():
             st.subheader('Project Overview')
             st.markdown("""
-                        The Personal Finance Dashboard extracts expenditure data from Bluecoins and creates a dashboard to aid in budgeting and financial management. 
-                        Bluecoins is an expense tracking app that allows export of data in CSV format. The Personal Finance Dashboard takes this file or 
-                        any other file with the same CSV format to generate analytics.
-                        """ )
+                        The Personal Finance Dashboard extracts expenditure data from Bluecoins and creates a dashboard to aid in budgeting and financial management.
+                        Bluecoins is an expense tracking app that allows export of data in CSV format. The Personal Finance Dashboard takes this file or
+                        any other file with the same CSV format to generate analytics — plus AI-generated spending summaries and anomaly detection.
+                        """)
             try:
                 personal_finance = Image.open('images/finance.jpg')
                 st.image(personal_finance, caption='Source: LittlePigPower/Shutterstock.com', use_container_width=True)
             except FileNotFoundError:
-                st.warning(f"Image not found")
-
-        with st.container():
-            st.subheader('Motivation Behind the Project')
-            st.markdown("""
-                        I’ve been using the Bluecoins app to track my expenses for over a year now, and using my recorded data, I want to gain insights about my expenditure. 
-                        Some of the questions I aim to answer are as follows:
-
-                        1. Where am I spending the most?
-                        2. What should be my daily, weekly, and monthly budget based on my spending patterns?
-                        3. Where do most of my money come from?
-                        4. What are my most preferred payment and receiving methods?
-                        5. How much money comes in and out of my accounts over time?
-
-                        In addition, I wanted to apply what I’ve learned in programming so far. This covers Python (Pandas, SQLAlchemy, Plotly, Streamlit), 
-                        SQL (relational databases, how to write queries), Git workflow, project management and documentation.
-                        """ )
-            try:
-                architecture_diagram = Image.open('images/Architecture Diagram.jpg')
-                st.image(architecture_diagram, caption='Technologies used', use_container_width=True)
-            except FileNotFoundError:
-                st.warning(f"Image not found")
+                st.warning("Image not found")
 
         with st.container():
             st.subheader('Get Started')
             st.markdown("""
                         To use the app, kindly follow these instructions:
 
-                        1. Export transactions data from Bluecoins app. This will create a file called ‘transactions_list.csv’.
-                        2. Go to the ‘Data’ tab and upload the file. The dashboard is created automatically once the file is uploaded. Dataframes containing raw and
+                        1. Export transactions data from Bluecoins app. This will create a file called 'transactions_list.csv'.
+                        2. Go to the 'Data' tab and upload the file. The dashboard is created automatically once the file is uploaded. Dataframes containing raw and
                         derived data are also shown. You can explore the data by clicking on the expanders.
-                        3. Go to the ‘Dashboard’ tab and explore the charts. Use the filters on the left sidebar to show specific plots or views.
-                        """ )
+                        3. Go to the 'Dashboard' tab and explore the charts. Use the filters on the left sidebar to show specific plots or views.
+                        4. Go to the 'AI Insights' tab for an AI-generated summary of your spending and flagged unusual transactions.
+                        """)
 
     # --- Data Tab ---
     with tab2:
@@ -127,10 +139,23 @@ def main():
                 if 'account' in df.columns:
                     df = df[df['account'].isin(selected_accounts)]
 
+                    # --- Summary metric cards ---
+                    total_spent = df['processed_amount'].sum()
+                    avg_txn = df['processed_amount'].mean()
+                    txn_count = len(df)
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Total Amount", f"{total_spent:,.2f}")
+                    c2.metric("Transactions", f"{txn_count}")
+                    c3.metric("Avg. Transaction", f"{avg_txn:,.2f}")
+
                     # --- Total Amount by Category ---
                     st.subheader("Total Amount by Category")
                     total_by_category = df.groupby('category')['processed_amount'].sum().reset_index()
-                    st.bar_chart(data=total_by_category, x='category', y='processed_amount')
+                    st.plotly_chart(
+                        px.bar(total_by_category, x='category', y='processed_amount',
+                               color='category', color_discrete_sequence=CHART_COLORS),
+                        use_container_width=True
+                    )
 
                     # --- Spending Over Time ---
                     st.subheader("Spending Over Time")
@@ -142,15 +167,28 @@ def main():
                         df['period'] = df['date'].dt.to_period('M')
 
                     spending_over_time = df.groupby('period')['processed_amount'].sum().reset_index()
-                    st.line_chart(data=spending_over_time, x='period', y='processed_amount')
+                    spending_over_time['period'] = spending_over_time['period'].astype(str)
+                    st.plotly_chart(
+                        px.line(spending_over_time, x='period', y='processed_amount', markers=True,
+                                color_discrete_sequence=[ACCENT_2]),
+                        use_container_width=True
+                    )
 
                     # --- New Graphs! ---
                     st.subheader("Category Distribution (Pie Chart)")
                     pie_data = total_by_category.set_index('category')
-                    st.plotly_chart(px.pie(pie_data, values='processed_amount', names=pie_data.index, title='Spending by Category'))
+                    st.plotly_chart(
+                        px.pie(pie_data, values='processed_amount', names=pie_data.index,
+                               title='Spending by Category', color_discrete_sequence=CHART_COLORS),
+                        use_container_width=True
+                    )
 
                     st.subheader("Spending Trend (Area Chart)")
-                    st.area_chart(data=spending_over_time, x='period', y='processed_amount')
+                    st.plotly_chart(
+                        px.area(spending_over_time, x='period', y='processed_amount',
+                                color_discrete_sequence=[ACCENT]),
+                        use_container_width=True
+                    )
 
                 else:
                     st.warning("⚠️ The uploaded file does not have an 'account' column. Please upload a valid file!")
@@ -159,8 +197,31 @@ def main():
         else:
             st.info("⚠️ Please generate the dashboard from the Data tab first!")
 
-    # --- Documentation Tab ---
+    # --- AI Insights Tab ---
     with tab4:
+        st.title("🤖 AI Insights")
+
+        if "cleaned_transactions" in st.session_state:
+            df = st.session_state["cleaned_transactions"]
+
+            st.subheader("AI Spending Summary")
+            with st.spinner("Generating summary..."):
+                summary = generate_ai_summary(df)
+            st.markdown(f'<div class="ai-summary-box">{summary}</div>', unsafe_allow_html=True)
+            st.caption("Uses Groq (LLaMA 3) when GROQ_API_KEY is set — otherwise a rule-based summary.")
+
+            st.subheader("Unusual Transaction Detector")
+            anomalies = detect_anomalies(df)
+            if anomalies.empty:
+                st.success("No unusual transactions detected for the current data.")
+            else:
+                st.warning(f"⚠️ {len(anomalies)} unusual transaction(s) flagged (statistical outliers by category).")
+                st.dataframe(anomalies)
+        else:
+            st.info("⚠️ Please upload your transactions file in the Data tab first!")
+
+    # --- Documentation Tab ---
+    with tab5:
         st.subheader('Architecture Diagram')
         try:
             architecture_diagram = Image.open('images/Architecture Diagram.jpg')
