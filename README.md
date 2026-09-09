@@ -86,9 +86,4 @@ docker-compose up
 
 4. Explore the **Dashboard** tab for charts, and the **AI Insights** tab for the AI summary and anomaly flags
 
-## License
 
-MIT
-
-```
-```
