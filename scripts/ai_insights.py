@@ -1,12 +1,12 @@
 """
 AI Insights module for the Personal Finance Dashboard.
 
-Adds two AI-powered features:
-1. generate_ai_summary()  - a natural-language spending summary
+1. generate_ai_summary()  - a plain-English spending summary
    (uses Groq/LLaMA 3 if GROQ_API_KEY is set, otherwise falls back
    to a rule-based summary so the app still works with zero setup).
-2. detect_anomalies()     - flags unusually large transactions per
-   category using a z-score based outlier check.
+2. detect_anomalies()     - flags unusually large expenses using a
+   z-score based outlier check across all expenses, plus a friendly
+   one-line explanation of what was found.
 """
 
 import os
@@ -19,32 +19,63 @@ except ImportError:
     _GROQ_AVAILABLE = False
 
 
+def _currency_symbol(df: pd.DataFrame) -> str:
+    if 'currency' in df.columns and not df['currency'].dropna().empty:
+        code = str(df['currency'].dropna().iloc[0]).upper()
+        return {"USD": "$", "EUR": "€", "GBP": "£", "INR": "₹", "PHP": "₱"}.get(code, code + " ")
+    return "$"
+
+
+def _split_income_expense(df: pd.DataFrame):
+    expenses = df[df['processed_amount'] < 0].copy()
+    expenses['abs_amount'] = expenses['processed_amount'].abs()
+    income = df[df['processed_amount'] > 0].copy()
+    return expenses, income
+
+
 def _rule_based_summary(df: pd.DataFrame) -> str:
-    """Fallback summary generator - no API key required."""
+    """Fallback summary generator - plain English, no API key required."""
     if df.empty:
-        return "No transaction data available to summarize."
+        return "No transactions yet — upload a file to see your summary here."
 
-    total_spent = df['processed_amount'].sum()
-    avg_transaction = df['processed_amount'].mean()
+    sym = _currency_symbol(df)
+    expenses, income = _split_income_expense(df)
 
-    lines = [f"You made **{len(df)}** transactions totaling **{total_spent:,.2f}**."]
+    if expenses.empty:
+        return "No spending found in this file — just income, it looks like."
 
-    if 'category' in df.columns:
-        by_cat = df.groupby('category')['processed_amount'].sum()
+    total_spent = expenses['abs_amount'].sum()
+    avg_expense = expenses['abs_amount'].mean()
+
+    sentences = [
+        f"You spent {sym}{total_spent:,.0f} in total across {len(expenses)} purchases."
+    ]
+
+    if 'category' in expenses.columns:
+        by_cat = expenses.groupby('category')['abs_amount'].sum()
         top_category = by_cat.idxmax()
         top_amt = by_cat.max()
         share = (top_amt / total_spent * 100) if total_spent else 0
-        lines.append(
-            f"Your top spending category is **{top_category}**, at **{top_amt:,.2f}** ({share:.1f}% of total)."
+        sentences.append(
+            f"Most of that went on **{top_category}** — {sym}{top_amt:,.0f}, or about {share:.0f}% of everything you spent."
         )
 
-    lines.append(f"Average transaction size: **{avg_transaction:,.2f}**.")
-    return "\n\n".join(lines)
+    sentences.append(f"On average, each purchase came out to around {sym}{avg_expense:,.0f}.")
+
+    if not income.empty:
+        total_income = income['processed_amount'].sum()
+        net = total_income - total_spent
+        if net >= 0:
+            sentences.append(f"You brought in {sym}{total_income:,.0f}, so you came out {sym}{net:,.0f} ahead this period. 👍")
+        else:
+            sentences.append(f"You brought in {sym}{total_income:,.0f}, which means you spent {sym}{abs(net):,.0f} more than you earned this period.")
+
+    return " ".join(sentences)
 
 
 def generate_ai_summary(df: pd.DataFrame) -> str:
     """
-    Returns a short natural-language summary of the spending data.
+    Returns a short, plain-English summary of the spending data.
     Uses Groq (LLaMA 3) when GROQ_API_KEY is available; otherwise
     falls back to a deterministic rule-based summary.
     """
@@ -54,58 +85,82 @@ def generate_ai_summary(df: pd.DataFrame) -> str:
         return _rule_based_summary(df)
 
     try:
+        expenses, income = _split_income_expense(df)
+        if expenses.empty:
+            return _rule_based_summary(df)
+
         client = Groq(api_key=api_key)
+        sym = _currency_symbol(df)
 
         category_totals = (
-            df.groupby('category')['processed_amount'].sum()
+            expenses.groupby('category')['abs_amount'].sum()
             .sort_values(ascending=False)
             .head(8)
             .round(2)
             .to_dict()
         )
+        total_income = income['processed_amount'].sum() if not income.empty else 0
 
         prompt = f"""
-        You are a personal finance assistant. Given this spending breakdown
-        by category, write a short, friendly 2-4 sentence summary:
-        highlight the biggest spending area, give one actionable budgeting
-        tip, and end on an encouraging note. Keep it concise, no headers.
+        You are explaining someone's spending to them in plain, everyday
+        language - imagine talking to a friend who isn't into finance
+        jargon. No bullet points, no bold markdown, no percentages over
+        100%, no technical terms like "z-score" or "variance". Just 2-4
+        short, warm, easy-to-read sentences: mention the biggest spending
+        category, give one simple money tip, and end on an encouraging
+        note. Use the currency symbol "{sym}" for amounts.
 
-        Spending by category: {category_totals}
-        Total transactions: {len(df)}
+        Expenses by category: {category_totals}
+        Total income for period: {total_income:,.2f}
+        Number of expense transactions: {len(expenses)}
         """
 
         response = client.chat.completions.create(
             model="llama3-70b-8192",
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=250,
+            max_tokens=220,
             temperature=0.6,
         )
         return response.choices[0].message.content.strip()
 
     except Exception:
-        # API key invalid, rate limited, offline, etc. - fail safe.
         return _rule_based_summary(df)
 
 
-def detect_anomalies(df: pd.DataFrame, z_threshold: float = 2.5) -> pd.DataFrame:
+def detect_anomalies(df: pd.DataFrame, z_threshold: float = 1.75) -> pd.DataFrame:
     """
-    Flags unusually large transactions per category using a z-score
-    on the absolute transaction amount within each category.
-    Returns a DataFrame of flagged rows with a 'z_score' column,
-    sorted by how extreme they are.
+    Flags unusually large expenses using a z-score computed across ALL
+    expenses (not per-category), since per-category groups are often
+    too small to be statistically reliable.
     """
-    if df.empty or 'category' not in df.columns:
+    if df.empty:
         return pd.DataFrame()
 
-    working = df.copy()
-    working['abs_amount'] = working['processed_amount'].abs()
+    expenses, _ = _split_income_expense(df)
+    if expenses.empty or len(expenses) < 4:
+        return pd.DataFrame()
 
-    def _zscore(group):
-        std = group['abs_amount'].std()
-        mean = group['abs_amount'].mean()
-        group['z_score'] = 0 if (std == 0 or pd.isna(std)) else (group['abs_amount'] - mean) / std
-        return group
+    mean = expenses['abs_amount'].mean()
+    std = expenses['abs_amount'].std()
+    if std == 0 or pd.isna(std):
+        return pd.DataFrame()
 
-    scored = working.groupby('category', group_keys=False).apply(_zscore)
-    flagged = scored[scored['z_score'].abs() >= z_threshold]
+    expenses['z_score'] = (expenses['abs_amount'] - mean) / std
+    flagged = expenses[expenses['z_score'] >= z_threshold]
     return flagged.sort_values('z_score', ascending=False)
+
+
+def describe_anomalies(anomalies: pd.DataFrame, df: pd.DataFrame) -> str:
+    """One friendly sentence summarizing what the anomaly table found."""
+    if anomalies.empty:
+        return "Nothing unusual — your spending looks pretty consistent this period."
+
+    sym = _currency_symbol(df)
+    top = anomalies.iloc[0]
+    label_col = next((c for c in ['title', 'item', 'description'] if c in anomalies.columns), None)
+    label = f" ({top[label_col]})" if label_col else ""
+    amount = abs(top['processed_amount'])
+
+    if len(anomalies) == 1:
+        return f"One purchase stands out{label} — {sym}{amount:,.0f}, well above what you usually spend."
+    return f"{len(anomalies)} purchases stand out as unusually large, the biggest being{label} at {sym}{amount:,.0f}."
